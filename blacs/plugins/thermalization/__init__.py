@@ -35,7 +35,7 @@ from .duty import (
 # its own duty cycle from shots and shares the queue's idle timeout.
 THERMAL_CHANNELS = [
     dict(device='pci_6534_1', line='port1/line0', active_high=True, period_s=10.0),
-    dict(device='pci_6534_2', line='port0/line7', active_high=True, period_s=4.0),
+    dict(device='pci_6534_2', line='port0/line7', active_high=True, period_s=10.0),
 ]
 # Entries can override the defaults below with port_index and clock_times_dataset.
 # For unstructured two-dimensional DO tables, use this column instead of the
