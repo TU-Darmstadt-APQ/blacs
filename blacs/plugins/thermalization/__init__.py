@@ -1,12 +1,13 @@
-"""Maintain an NI TTL output's thermal duty cycle between BLACS shots.
+"""Maintain NI TTL outputs' thermal duty cycles between BLACS shots.
 
-Set THERMAL_DEVICE_NAME and THERMAL_TTL_CHANNEL for the apparatus before
+Configure THERMAL_CHANNELS for the apparatus before
 enabling this plugin in ``[BLACS/plugins]``.
 """
 
 import logging
 import time
-from math import ceil
+from collections import defaultdict
+from math import ceil, isfinite
 from operator import index as integer_index
 
 import labscript_utils.h5_lock  # noqa: F401 - required before importing h5py
@@ -30,10 +31,13 @@ from .duty import (
 )
 
 
-# Apparatus configuration. Fill in these two strings before enabling the plugin.
-THERMAL_DEVICE_NAME = 'pci_6534_1'
-THERMAL_TTL_CHANNEL = 'port1/line0'  # for example: 'port0/line3'
-ACTIVE_HIGH = True
+# One entry per physical output. Periods are in seconds. Each line learns
+# its own duty cycle from shots and shares the queue's idle timeout.
+THERMAL_CHANNELS = [
+    dict(device='pci_6534_1', line='port1/line0', active_high=True, period_s=10.0),
+    dict(device='pci_6534_2', line='port0/line7', active_high=True, period_s=4.0),
+]
+# Entries can override the defaults below with port_index and clock_times_dataset.
 # For unstructured two-dimensional DO tables, use this column instead of the
 # numeric suffix of ``portN``. Leave as None for the usual port-number mapping.
 THERMAL_DO_PORT_INDEX = None
@@ -47,7 +51,6 @@ THERMAL_CLOCK_TIMES_DATASET = None
 
 # Thermalisation policy.
 IDLE_TIMEOUT_S = 30.0
-KEEP_WARM_PERIOD_S = 10.0
 DUTY_HISTORY_SIZE = 100
 TIMER_INTERVAL_MS = 200
 # Allow the queue manager to start a just-dequeued final shot, or requeue a
@@ -66,17 +69,17 @@ def _split_ttl_channel(channel):
         line = int(line)
     except (AttributeError, TypeError, ValueError):
         raise ValueError(
-            'THERMAL_TTL_CHANNEL must have the form portN/lineM, not %r' % channel
+            'TTL line must have the form portN/lineM, got %r' % channel
         )
     if not port or line < 0:
         raise ValueError('invalid NI TTL channel %r' % channel)
     return port, line
 
 
-def _port_index(port):
-    if THERMAL_DO_PORT_INDEX is not None:
+def _port_index(port, override):
+    if override is not None:
         try:
-            index = integer_index(THERMAL_DO_PORT_INDEX)
+            index = integer_index(override)
         except TypeError:
             raise ValueError('THERMAL_DO_PORT_INDEX must be an integer or None')
         if index < 0:
@@ -92,7 +95,7 @@ def _port_index(port):
         )
 
 
-def _ttl_levels(do_table, port, line, packed_bit_index=None):
+def _ttl_levels(do_table, port, line, packed_bit_index, port_index):
     """Return physical TTL levels from structured or packed NI DO tables."""
     if do_table.dtype.names is not None:
         if port not in do_table.dtype.names:
@@ -105,7 +108,7 @@ def _ttl_levels(do_table, port, line, packed_bit_index=None):
             packed_values = values
             bit_index = packed_bit_index
         elif values.ndim == 2:
-            index = _port_index(port)
+            index = _port_index(port, port_index)
             if not 0 <= index < values.shape[1]:
                 raise RuntimeError('DO table has no column for %s' % port)
             packed_values = values[:, index]
@@ -114,6 +117,158 @@ def _ttl_levels(do_table, port, line, packed_bit_index=None):
             raise RuntimeError('unsupported %d-dimensional DO table' % values.ndim)
 
     return packed_ttl_levels(packed_values, bit_index)
+
+
+class ThermalChannel:
+    """Configuration, duty history and manual output state for one NI line."""
+
+    def __init__(
+        self, device, line, active_high, period_s, port_index=THERMAL_DO_PORT_INDEX,
+        clock_times_dataset=THERMAL_CLOCK_TIMES_DATASET,
+    ):
+        self.device = device
+        self.line = line
+        self.port, self.bit = _split_ttl_channel(line)
+        if not isinstance(active_high, bool):
+            raise ValueError('active_high must be True or False')
+        self.active_high = active_high
+        self.period_s = float(period_s)
+        if not isfinite(self.period_s) or self.period_s <= 0:
+            raise ValueError(
+                'period_s must be finite and positive for %s/%s' % (device, line)
+            )
+        self.port_index = port_index
+        self.clock_times_dataset = clock_times_dataset
+        self.history = DutyHistory(DUTY_HISTORY_SIZE)
+        self.last_shot_duty = None
+        self.output_active = None
+        self.error = None
+        self.waiting_for_manual = False
+
+    def read_sample(self, h5_file, wait_times, wait_durations):
+        values = self._read_ttl_levels(h5_file)
+        times = self._read_clock_times(h5_file, len(values))
+        active, total, value_times = self._trace_duty(times, values)
+        wait_active, wait_total = wait_duty_seconds(
+            value_times, values, wait_times, wait_durations, self.active_high
+        )
+        return active + wait_active, total + wait_total, values[-1] == self.active_high
+
+    def set_error(self, message):
+        self.error = message
+        self.waiting_for_manual = False
+        logger.error('%s/%s: %s', self.device, self.line, message)
+
+    def _read_ttl_levels(self, h5_file):
+        """Read the configured physical TTL from an NI digital-output table."""
+        port, line = self.port, self.bit
+        try:
+            do_table = h5_file['devices'][self.device]['DO']
+        except KeyError:
+            raise RuntimeError(
+                'no DO table for %s on %s'
+                % (self.line, self.device)
+            )
+
+        packed_bit_index = None
+        if do_table.dtype.names is None and do_table.ndim == 1:
+            packed_bit_index = self._packed_bit_index(h5_file, port, line)
+        values = _ttl_levels(do_table, port, line, packed_bit_index, self.port_index)
+        if not values:
+            raise RuntimeError('DO table for %s is empty' % self.device)
+        return values
+
+    def _trace_duty(self, times, values):
+        """Return programmed duty seconds and the timestamp for each DO value."""
+        if len(times) == len(values):
+            active_time, total_time = duty_from_trace(
+                times, values, active_high=self.active_high
+            )
+            value_times = times
+        elif len(times) == len(values) + 1:
+            active_time, total_time = duty_from_intervals(
+                times, values, active_high=self.active_high
+            )
+            value_times = times[:-1]
+        else:
+            raise RuntimeError(
+                'clock-times dataset has %d samples for %d DO rows'
+                % (len(times), len(values))
+            )
+        return active_time, total_time, value_times
+
+    def _read_clock_times(self, h5_file, do_row_count):
+        """Load direct timing data for the NI DO table from the shot file."""
+        if self.clock_times_dataset is not None:
+            candidate_paths = [self.clock_times_dataset]
+        else:
+            device_path = 'devices/%s' % self.device
+            candidate_paths = [
+                device_path + '/TIMES',
+                device_path + '/CLOCK_TIMES',
+                device_path + '/clock_times',
+                device_path + '/times',
+            ]
+
+        for path in candidate_paths:
+            if path in h5_file:
+                times = h5_file[path][:]
+                if times.ndim != 1:
+                    raise RuntimeError(
+                        'clock-times dataset %r must be one-dimensional' % path
+                    )
+                if len(times) in (do_row_count, do_row_count + 1):
+                    return times
+                raise RuntimeError(
+                    'clock-times dataset %r has %d samples for %d DO rows'
+                    % (path, len(times), do_row_count)
+                )
+
+        raise RuntimeError(
+            'no direct clock-times dataset found; set clock_times_dataset'
+        )
+
+    def _packed_bit_index(self, h5_file, port_name, line):
+        """Find a packed DO bit offset using NI_DAQmx's stored port layout."""
+        try:
+            connection_properties = properties.get(
+                h5_file, self.device, 'connection_table_properties'
+            )
+            ports = connection_properties['ports']
+        except (KeyError, TypeError, AttributeError):
+            # Older NI_DAQmx files packed the usual four byte-wide ports.
+            if line >= NI_LINES_PER_PORT:
+                raise RuntimeError(
+                    'line%d is outside legacy %s layout' % (line, port_name)
+                )
+            return _port_index(port_name, self.port_index) * NI_LINES_PER_PORT + line
+
+        try:
+            port_items = ports.items()
+        except AttributeError:
+            raise RuntimeError('connection-table ports metadata is malformed')
+
+        offset = 0
+        for name, port in port_items:
+            try:
+                supports_buffered = port['supports_buffered']
+                num_lines = integer_index(port['num_lines'])
+            except (KeyError, TypeError):
+                raise RuntimeError(
+                    'connection-table metadata for %s is malformed' % name
+                )
+            if num_lines < 0:
+                raise RuntimeError(
+                    'connection-table metadata for %s is malformed' % name
+                )
+            if not supports_buffered:
+                continue
+            if name == port_name:
+                if not 0 <= line < num_lines:
+                    raise RuntimeError('line%d is outside %s' % (line, port_name))
+                return offset + line
+            offset += num_lines
+        raise RuntimeError('%s is not a buffered NI port' % port_name)
 
 
 class Plugin(object):
@@ -126,14 +281,16 @@ class Plugin(object):
         self.empty_queue_timer = None
         self.keep_warm_timer = None
 
-        self.history = DutyHistory(DUTY_HISTORY_SIZE)
-        self.last_shot_duty = None
+        self.channels = [ThermalChannel(**entry) for entry in THERMAL_CHANNELS]
+        outputs = {(ch.device, ch.port, ch.bit) for ch in self.channels}
+        if not outputs or len(outputs) != len(self.channels):
+            raise ValueError('Configure at least one TTL output and list each output once')
         self.state = 'Monitoring'
         self.detail = 'Waiting for the first completed shot'
 
         self.current_shot = None
         self.pending_shot = None
-        self.keep_warm_active = False
+        self.keep_warm_started = None
         self.routine_paused = False
         # Set from BLACS' queue pause button. The button is also updated by
         # ExperimentQueue.manager_paused, so this covers programmatic pauses.
@@ -143,6 +300,10 @@ class Plugin(object):
         self.queue_empty_started = None
         self.interruption_reason = None
         self.interruption_ready_at = None
+
+    @property
+    def keep_warm_active(self):
+        return self.keep_warm_started is not None
 
     # BLACS plugin boilerplate:
     def get_menu_class(self):
@@ -243,7 +404,7 @@ class Plugin(object):
             if self.keep_warm_timer is not None:
                 self.keep_warm_timer.stop()
             self._set_status(
-                'Paused', 'Keep-warm switching paused; TTL held at current level'
+                'Paused', 'Keep-warm switching paused; outputs held at current levels'
             )
             return
 
@@ -261,11 +422,12 @@ class Plugin(object):
             self._on_timer_tick()
 
     @callback(priority=-100)
+    @inmain_decorator(True)
     def pre_transition_to_buffered(self, h5_filepath):
         """End idle pulsing and prepare the next compiled shot's sample."""
         self._clear_interruption()
-        was_keep_warm = self.keep_warm_active
-        inmain(self._stop_keep_warm)
+        pulsed = {ch for ch in self.channels if ch.output_active is not None}
+        self._stop_keep_warm()
         self._finalise_pending_shot(time.monotonic())
         # The actual wait durations are written to HDF5 only while BLACS
         # transitions back to manual, so defer duty accounting to shot_complete.
@@ -273,16 +435,18 @@ class Plugin(object):
             'path': h5_filepath,
             # Keep-warm can disturb the first real shot's effective duty. Its
             # programmed portion and following static interval are both ignored.
-            'ignore': was_keep_warm,
+            'ignore': pulsed,
         }
         self._set_status('Shot running', 'Prepared duty sample for queued shot')
 
+    @inmain_decorator(True)
     def science_starting(self, h5_filepath):
         if self.current_shot is not None:
             self._set_status(
-                'Shot running', 'Thermal TTL is controlled by the buffered shot'
+                'Shot running', 'Thermal outputs are controlled by the buffered shot'
             )
 
+    @inmain_decorator(True)
     def science_over(self, h5_filepath):
         """Mark the beginning of the final static interval for this shot."""
         if self.current_shot is None:
@@ -292,26 +456,33 @@ class Plugin(object):
     @callback(priority=100)
     def shot_complete(self, h5_filepath):
         """Read the completed shot once its wait-monitor data has been saved."""
-        if self.current_shot is None:
+        shot = self.current_shot
+        if shot is None:
             return
         try:
-            active_time, total_time, final_active = self._read_shot_duty(h5_filepath)
+            samples, errors = self._read_shot_duty(h5_filepath)
         except Exception as exc:
-            self.current_shot = None
-            self._set_error('Could not read completed thermal TTL duty: %s' % exc)
-            return
+            samples = {}
+            errors = {ch: str(exc) for ch in self.channels}
+        inmain(self._record_completed_shot, shot, samples, errors)
 
-        self.pending_shot = self.current_shot
-        self.pending_shot.update(
-            active_time=active_time,
-            total_time=total_time,
-            final_active=final_active,
-            static_since=self.pending_shot.get('static_since', time.monotonic()),
-        )
+    def _record_completed_shot(self, shot, samples, errors):
+        # A queue abort can arrive while the queue thread reads the file.
+        if self.current_shot is not shot:
+            return
         self.current_shot = None
-        self._set_status(
-            'Monitoring', 'Recorded shot duty including measured waits'
-        )
+        for channel in self.channels:
+            if channel in errors:
+                channel.set_error('Could not read shot duty: %s' % errors[channel])
+            else:
+                channel.error = None
+        if not samples:
+            self._set_status('Error', 'Could not read duty for any configured output')
+            return
+        self.pending_shot = shot
+        shot['samples'] = samples
+        shot.setdefault('static_since', time.monotonic())
+        self._set_status('Monitoring', 'Recorded shot duty including measured waits')
 
         # A queue pause does not interrupt a currently running shot. Once it
         # has completed and BLACS is back in manual mode, finalise it at the
@@ -356,7 +527,7 @@ class Plugin(object):
             return
         # A queued pause can arrive while shot-complete is still unwinding.
         # Do not pulse until the active shot has relinquished the buffered DO.
-        if self.current_shot is not None:
+        if self.current_shot is not None or self.keep_warm_active:
             return
         if self.pending_shot is None:
             reason = 'Queue paused' if self.queue_paused else 'Queue empty'
@@ -364,9 +535,6 @@ class Plugin(object):
                 'Monitoring', reason + '; no completed shot is available yet'
             )
             return
-        if self.keep_warm_active:
-            return
-
         # If a pause or queue-empty event occurs just after science_over but
         # before shot_complete has parsed the measured waits, keep only the
         # preceding static interval. An event during a real shot must not
@@ -475,83 +643,21 @@ class Plugin(object):
             return
         if now < self.interruption_ready_at:
             return
-        try:
-            target_tab = self._target_tab()
-        except Exception as exc:
-            self._set_error_main(
-                'Could not access thermal NI after interruption: %s' % exc
-            )
-            return
-        if target_tab.mode != MODE_MANUAL:
-            self._set_status(
-                'Error',
-                '%s; waiting for thermal NI manual mode'
-                % self.interruption_reason,
-            )
-            return
-
         self._clear_interruption()
         self._start_keep_warm(now)
 
     def _read_shot_duty(self, h5_filepath):
-        """Read the packed NI values and their timestamps directly from HDF5."""
+        """Read all lines against the same completed shot and measured waits."""
+        samples = {}
+        errors = {}
         with h5py.File(h5_filepath, 'r') as h5_file:
-            values = self._read_ttl_levels(h5_file)
-            times = self._read_clock_times(h5_file, len(values))
-            wait_times, wait_durations = self._read_waits(h5_file)
-
-        active_time, total_time, value_times = self._trace_duty(times, values)
-        wait_active_time, wait_total_time = wait_duty_seconds(
-            value_times,
-            values,
-            wait_times,
-            wait_durations,
-            active_high=ACTIVE_HIGH,
-        )
-        return (
-            active_time + wait_active_time,
-            total_time + wait_total_time,
-            bool(values[-1]) == ACTIVE_HIGH,
-        )
-
-    def _read_ttl_levels(self, h5_file):
-        """Read the configured physical TTL from an NI digital-output table."""
-        port, line = _split_ttl_channel(THERMAL_TTL_CHANNEL)
-        try:
-            do_table = h5_file['devices'][THERMAL_DEVICE_NAME]['DO']
-        except KeyError:
-            raise RuntimeError(
-                'no DO table for %s on %s'
-                % (THERMAL_TTL_CHANNEL, THERMAL_DEVICE_NAME)
-            )
-
-        packed_bit_index = None
-        if do_table.dtype.names is None and do_table.ndim == 1:
-            packed_bit_index = self._packed_bit_index(h5_file, port, line)
-        values = _ttl_levels(do_table, port, line, packed_bit_index)
-        if not values:
-            raise RuntimeError('DO table for %s is empty' % THERMAL_DEVICE_NAME)
-        return values
-
-    @staticmethod
-    def _trace_duty(times, values):
-        """Return programmed duty seconds and the timestamp for each DO value."""
-        if len(times) == len(values):
-            active_time, total_time = duty_from_trace(
-                times, values, active_high=ACTIVE_HIGH
-            )
-            value_times = times
-        elif len(times) == len(values) + 1:
-            active_time, total_time = duty_from_intervals(
-                times, values, active_high=ACTIVE_HIGH
-            )
-            value_times = times[:-1]
-        else:
-            raise RuntimeError(
-                'clock-times dataset has %d samples for %d DO rows'
-                % (len(times), len(values))
-            )
-        return active_time, total_time, value_times
+            waits = self._read_waits(h5_file)
+            for channel in self.channels:
+                try:
+                    samples[channel] = channel.read_sample(h5_file, *waits)
+                except Exception as exc:
+                    errors[channel] = str(exc)
+        return samples, errors
 
     @staticmethod
     def _read_waits(h5_file):
@@ -564,104 +670,29 @@ class Plugin(object):
             raise RuntimeError('data/waits lacks time or duration fields')
         return waits['time'], waits['duration']
 
-    @staticmethod
-    def _read_clock_times(h5_file, do_row_count):
-        """Load direct timing data for the NI DO table from the shot file."""
-        if THERMAL_CLOCK_TIMES_DATASET is not None:
-            candidate_paths = [THERMAL_CLOCK_TIMES_DATASET]
-        else:
-            device_path = 'devices/%s' % THERMAL_DEVICE_NAME
-            candidate_paths = [
-                device_path + '/TIMES',
-                device_path + '/CLOCK_TIMES',
-                device_path + '/clock_times',
-                device_path + '/times',
-            ]
-
-        for path in candidate_paths:
-            if path in h5_file:
-                times = h5_file[path][:]
-                if times.ndim != 1:
-                    raise RuntimeError(
-                        'clock-times dataset %r must be one-dimensional' % path
-                    )
-                if len(times) in (do_row_count, do_row_count + 1):
-                    return times
-                raise RuntimeError(
-                    'clock-times dataset %r has %d samples for %d DO rows'
-                    % (path, len(times), do_row_count)
-                )
-
-        raise RuntimeError(
-            'no direct clock-times dataset found; set THERMAL_CLOCK_TIMES_DATASET'
-        )
-
-    @staticmethod
-    def _packed_bit_index(h5_file, port_name, line):
-        """Find a packed DO bit offset using NI_DAQmx's stored port layout."""
-        try:
-            connection_properties = properties.get(
-                h5_file, THERMAL_DEVICE_NAME, 'connection_table_properties'
-            )
-            ports = connection_properties['ports']
-        except (KeyError, TypeError, AttributeError):
-            # Older NI_DAQmx files packed the usual four byte-wide ports.
-            if line >= NI_LINES_PER_PORT:
-                raise RuntimeError(
-                    'line%d is outside legacy %s layout' % (line, port_name)
-                )
-            return _port_index(port_name) * NI_LINES_PER_PORT + line
-
-        try:
-            port_items = ports.items()
-        except AttributeError:
-            raise RuntimeError('connection-table ports metadata is malformed')
-
-        offset = 0
-        for name, port in port_items:
-            try:
-                supports_buffered = port['supports_buffered']
-                num_lines = integer_index(port['num_lines'])
-            except (KeyError, TypeError):
-                raise RuntimeError(
-                    'connection-table metadata for %s is malformed' % name
-                )
-            if num_lines < 0:
-                raise RuntimeError(
-                    'connection-table metadata for %s is malformed' % name
-                )
-            if not supports_buffered:
-                continue
-            if name == port_name:
-                if not 0 <= line < num_lines:
-                    raise RuntimeError('line%d is outside %s' % (line, port_name))
-                return offset + line
-            offset += num_lines
-        raise RuntimeError('%s is not a buffered NI port' % port_name)
-
     def _finalise_pending_shot(self, now):
         shot = self.pending_shot
         if shot is None:
             return
         static_duration = max(0.0, now - shot['static_since'])
-        shot['total_time'] += static_duration
-        if shot['final_active']:
-            shot['active_time'] += static_duration
         self.pending_shot = None
-
-        if shot['ignore']:
-            detail = 'Ignored first shot after keep-warm'
-        else:
-            self.last_shot_duty = self.history.append_seconds(
-                shot['active_time'], shot['total_time']
-            )
-            detail = 'Recorded completed shot duty'
-        self._set_status('Monitoring', detail)
+        for channel, (active, total, final_active) in shot['samples'].items():
+            if channel in shot['ignore']:
+                continue
+            if final_active:
+                active += static_duration
+            try:
+                channel.last_shot_duty = channel.history.append_seconds(
+                    active, total + static_duration
+                )
+            except ValueError as exc:
+                channel.set_error('Invalid duty sample: %s' % exc)
+        self._set_status('Monitoring', 'Finalised completed shot duty')
 
     def _on_timer_tick(self):
         if self.routine_paused:
             self._set_status(
-                'Paused', 'Keep-warm switching paused; TTL held at current level'
+                'Paused', 'Keep-warm switching paused; outputs held at current levels'
             )
             return
 
@@ -692,7 +723,10 @@ class Plugin(object):
             self._start_keep_warm(now)
             return
 
-        self._refresh_keep_warm_status(now)
+        if any(ch.waiting_for_manual for ch in self.channels):
+            self._update_keep_warm_cycle(now)
+        else:
+            self._refresh_status()
 
     def _on_keep_warm_timer(self):
         """Apply a scheduled TTL edge and arm the next edge."""
@@ -701,107 +735,90 @@ class Plugin(object):
 
     def _update_keep_warm_cycle(self, now):
         """Set the current level and schedule the next drift-free cycle edge."""
-        if self.routine_paused:
-            if self.keep_warm_timer is not None:
-                self.keep_warm_timer.stop()
-            return
-
-        duty = self.history.mean
-        if duty is None:
-            self._set_error_main('No duty-cycle history available for keep-warm')
-            return
         elapsed = now - self.keep_warm_started
-        should_be_active = keep_warm_level(duty, elapsed, KEEP_WARM_PERIOD_S)
-        if should_be_active != self.keep_warm_output_active:
-            try:
-                self._set_target_active(should_be_active)
-            except Exception as exc:
-                self._set_error_main('Could not pulse thermal TTL: %s' % exc)
-                return
-            self.keep_warm_output_active = should_be_active
+        changes = defaultdict(list)
+        delays = {}
+        for channel in self.channels:
+            if channel.error:
+                continue
+            duty = channel.history.mean
+            active = keep_warm_level(duty, elapsed, channel.period_s)
+            if active != channel.output_active or channel.waiting_for_manual:
+                changes[channel.device].append((channel, active))
+            delays[channel] = keep_warm_transition_delay(duty, elapsed, channel.period_s)
 
-        # Recompute from the original monotonic epoch after the device write.
-        # This compensates for late callbacks and avoids accumulating drift.
-        schedule_time = time.monotonic()
-        schedule_elapsed = schedule_time - self.keep_warm_started
-        delay = keep_warm_transition_delay(
-            duty, schedule_elapsed, KEEP_WARM_PERIOD_S
-        )
+        for device, levels in changes.items():
+            self._program_levels(device, levels)
+
+        # Subtract time spent writing. If a deadline passed during a write,
+        # wake promptly and compute the current phase from the original epoch.
+        edges = [
+            delay for channel, delay in delays.items()
+            if delay is not None and not channel.error and not channel.waiting_for_manual
+        ]
         if self.keep_warm_timer is not None:
-            if delay is None:
-                self.keep_warm_timer.stop()
+            if edges:
+                remaining = min(edges) - (time.monotonic() - now)
+                # QTimer intervals are signed 32-bit milliseconds.
+                interval_ms = ceil(1000 * min(remaining, (2**31 - 1) / 1000))
+                self.keep_warm_timer.start(max(1, interval_ms))
             else:
-                self.keep_warm_timer.start(max(1, int(ceil(1000.0 * delay))))
-        self._refresh_keep_warm_status(schedule_time)
+                self.keep_warm_timer.stop()
+        if all(ch.error for ch in self.channels):
+            self._set_status('Error', 'No thermal outputs available')
+        else:
+            self._set_status('Keep-warm', 'Using the learned duty for each output')
 
-    def _refresh_keep_warm_status(self, now):
-        """Update the cycle countdown without controlling the TTL edge."""
-        elapsed = now - self.keep_warm_started
-        phase = elapsed % KEEP_WARM_PERIOD_S
-        self._set_status(
-            'Keep-warm',
-            'Cycle resets in %.1f s' % (KEEP_WARM_PERIOD_S - phase),
-        )
+    def _program_levels(self, device, levels):
+        """Stage coincident edges in the front panel, then program the NI tab once."""
+        staged = []
+        try:
+            tab = self.BLACS['experiment_queue'].BLACS.tablist[device]
+            if tab.mode != MODE_MANUAL:
+                for channel, _ in levels:
+                    channel.waiting_for_manual = True
+                return
+            for channel, active in levels:
+                try:
+                    output = tab.get_channel(channel.line)
+                    if output is None:
+                        raise RuntimeError('configured TTL channel is unavailable')
+                    output.set_value(active == channel.active_high, program=False)
+                    staged.append((channel, active))
+                except Exception as exc:
+                    channel.set_error('Could not stage TTL: %s' % exc)
+            if staged:
+                tab.program_device()
+        except Exception as exc:
+            for channel, _ in levels:
+                channel.set_error('Could not program NI device: %s' % exc)
+            return
+        for channel, active in staged:
+            channel.output_active = active
+            channel.waiting_for_manual = False
 
     def _start_keep_warm(self, now):
         if self.routine_paused:
             return
-        duty = self.history.mean
-        if duty is None:
-            self._set_error_main('No duty-cycle history available for keep-warm')
-            return
-        self.keep_warm_active = True
         self.keep_warm_started = now
-        self.keep_warm_output_active = None
-        self._set_status(
-            'Keep-warm', 'Pulsing at %.1f%% duty' % (100.0 * duty)
-        )
+        for channel in self.channels:
+            if channel.history.mean is None and not channel.error:
+                channel.set_error('No duty-cycle history available')
         self._update_keep_warm_cycle(now)
 
     def _stop_keep_warm(self):
-        self.keep_warm_active = False
-        self.keep_warm_output_active = None
+        self.keep_warm_started = None
+        for channel in self.channels:
+            channel.output_active = None
+            channel.waiting_for_manual = False
         if self.keep_warm_timer is not None:
             self.keep_warm_timer.stop()
-
-    def _target_tab(self):
-        try:
-            return self.BLACS['experiment_queue'].BLACS.tablist[THERMAL_DEVICE_NAME]
-        except KeyError:
-            raise RuntimeError(
-                'configured NI tab %r is not available' % THERMAL_DEVICE_NAME
-            )
-
-    @inmain_decorator(True)
-    def _set_target_active(self, active):
-        """Write the manual output from the Qt thread that owns the DeviceTab."""
-        tab = self._target_tab()
-        if tab.mode != MODE_MANUAL:
-            raise RuntimeError('target tab is not in manual mode')
-        channel = tab.get_channel(THERMAL_TTL_CHANNEL)
-        if channel is None:
-            raise RuntimeError('configured TTL channel is not available')
-        physical_level = bool(active) if ACTIVE_HIGH else not bool(active)
-        channel.set_value(physical_level, program=True)
-
-    def _set_error(self, message):
-        logger.error(message)
-        inmain(self._set_error_main, message)
-
-    def _set_error_main(self, message):
-        self._stop_keep_warm()
-        self._clear_interruption()
-        self._set_status('Error', message)
 
     @inmain_decorator(True)
     def _refresh_status(self):
         if self.tab is not None:
             self.tab.update_status(
-                self.state,
-                self.history.mean,
-                self.history.count,
-                self.last_shot_duty,
-                self.detail,
+                self.state, self.detail, self.channels, self.keep_warm_started
             )
 
     def close(self):
@@ -843,44 +860,21 @@ class ThermalizationTab(PluginTab):
         self.detail_label.setMinimumHeight(34)
         layout.addWidget(self.detail_label)
 
-        duty_group = QtWidgets.QGroupBox('Duty cycle')
-        duty_layout = QtWidgets.QVBoxLayout(duty_group)
-        duty_layout.setContentsMargins(14, 14, 14, 14)
-        duty_layout.setSpacing(10)
-
-        mean_layout = QtWidgets.QHBoxLayout()
-        mean_caption = QtWidgets.QLabel('Rolling mean')
-        self.mean_label = QtWidgets.QLabel('—')
-        self.mean_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        self.mean_label.setStyleSheet('font-size: 22px; font-weight: bold;')
-        mean_layout.addWidget(mean_caption)
-        mean_layout.addStretch(1)
-        mean_layout.addWidget(self.mean_label)
-        duty_layout.addLayout(mean_layout)
-
-        self.duty_bar = QtWidgets.QProgressBar()
-        self.duty_bar.setRange(0, 10000)
-        self.duty_bar.setValue(0)
-        self.duty_bar.setTextVisible(False)
-        self.duty_bar.setMinimumHeight(12)
-        duty_layout.addWidget(self.duty_bar)
-
-        self.samples_label = QtWidgets.QLabel('0 / %d' % DUTY_HISTORY_SIZE)
-        self.last_shot_label = QtWidgets.QLabel('—')
-        metrics_layout = QtWidgets.QFormLayout()
-        metrics_layout.setHorizontalSpacing(18)
-        metrics_layout.setVerticalSpacing(6)
-        metrics_layout.addRow('History samples:', self.samples_label)
-        metrics_layout.addRow('Last completed shot:', self.last_shot_label)
-        duty_layout.addLayout(metrics_layout)
-        layout.addWidget(duty_group)
+        self.outputs = QtWidgets.QTreeWidget()
+        self.outputs.setRootIsDecorated(False)
+        self.outputs.setHeaderLabels([
+            'NI device', 'TTL line', 'Period', 'Rolling mean', 'Last shot', 'Samples', 'Status'
+        ])
+        self.outputs.header().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        layout.addWidget(self.outputs, 1)
+        self.rows = {}
 
         self.pause_button = QtWidgets.QPushButton('Pause')
         self.pause_button.setCheckable(True)
         self.pause_button.setMinimumHeight(36)
         self.pause_button.setMinimumWidth(120)
         self.pause_button.setToolTip(
-            'Pause keep-warm switching and hold the thermal TTL at its current level'
+            'Pause keep-warm switching and hold all thermal outputs at their current levels'
         )
         self.pause_button.setIcon(
             self.pause_button.style().standardIcon(QtWidgets.QStyle.SP_MediaPause)
@@ -888,13 +882,12 @@ class ThermalizationTab(PluginTab):
 
         controls_layout = QtWidgets.QHBoxLayout()
         pause_hint = QtWidgets.QLabel(
-            'Pause holds the thermal TTL at its current level.'
+            'Pause holds all thermal outputs at their current levels.'
         )
         pause_hint.setWordWrap(True)
         controls_layout.addWidget(pause_hint, 1)
         controls_layout.addWidget(self.pause_button)
         layout.addLayout(controls_layout)
-        layout.addStretch(1)
 
     def set_routine_paused(self, paused):
         self.pause_button.setText('Resume' if paused else 'Pause')
@@ -905,7 +898,7 @@ class ThermalizationTab(PluginTab):
         )
         self.pause_button.setIcon(self.pause_button.style().standardIcon(icon))
 
-    def update_status(self, state, mean, count, last_shot, detail):
+    def update_status(self, state, detail, channels, keep_warm_started):
         self.state_label.setText(state)
         status_colour = {
             'Monitoring': '#2563a6',
@@ -923,17 +916,28 @@ class ThermalizationTab(PluginTab):
             ' font-weight: bold;'
             '}' % status_colour
         )
-        self.mean_label.setText('—' if mean is None else '%.2f%%' % (100.0 * mean))
-        self.duty_bar.setValue(0 if mean is None else int(round(10000.0 * mean)))
-        self.duty_bar.setToolTip(
-            'No recorded duty-cycle samples'
-            if mean is None
-            else 'Rolling mean: %.2f%%' % (100.0 * mean)
-        )
-        self.samples_label.setText('%d / %d' % (count, DUTY_HISTORY_SIZE))
-        self.last_shot_label.setText(
-            '—' if last_shot is None else '%.2f%%' % (100.0 * last_shot)
-        )
+        now = time.monotonic()
+        for channel in channels:
+            if channel not in self.rows:
+                self.rows[channel] = QtWidgets.QTreeWidgetItem(self.outputs, [
+                    channel.device, channel.line, '%g s' % channel.period_s
+                ])
+            row = self.rows[channel]
+            for column, duty in ((3, channel.history.mean), (4, channel.last_shot_duty)):
+                row.setText(column, '—' if duty is None else '%.2f%%' % (100 * duty))
+            row.setText(5, '%d / %d' % (channel.history.count, DUTY_HISTORY_SIZE))
+            status = state
+            if channel.error:
+                status = 'Error: ' + channel.error
+            elif channel.waiting_for_manual and state != 'Paused':
+                status = 'Waiting for manual mode'
+            elif state == 'Keep-warm':
+                status = 'Active' if channel.output_active else 'Inactive'
+                if 0 < channel.history.mean < 1:
+                    elapsed = now - keep_warm_started
+                    remaining = channel.period_s - elapsed % channel.period_s
+                    status += ' · cycle resets in %.1f s' % remaining
+            row.setText(6, status)
         self.detail_label.setText(detail)
 
     def get_save_data(self):
